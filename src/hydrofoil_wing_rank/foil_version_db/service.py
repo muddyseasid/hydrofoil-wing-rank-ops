@@ -157,6 +157,34 @@ class FoilVersionLedger:
             conn.execute("UPDATE ledger_meta SET meta_value = ? WHERE meta_key = 'active_epoch'", (str(new_epoch),))
             return CommitOutcome("committed", new_epoch, batch_key, "batch committed")
 
+    def get_commit(self, batch_key: str) -> BatchCommitRecord | None:
+        """Return the registered commit row for a batch key, if any."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM wing_rank_commits WHERE batch_key = ?", (str(batch_key),)
+            ).fetchone()
+            if row is None:
+                return None
+            return BatchCommitRecord(
+                batch_key=str(row["batch_key"]),
+                payload_hash=str(row["payload_hash"]),
+                version_epoch=int(row["version_epoch"]),
+                candidate_count=int(row["candidate_count"]),
+                status=str(row["status"]),
+                committed_ts=int(row["committed_ts"]),
+            )
+
+    def committed_ranking_digest(self, batch_key: str) -> str | None:
+        """Return the ranking digest checkpointed when a batch was committed."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT v.ranking_digest AS digest "
+                "FROM wing_rank_commits c JOIN foil_versions v "
+                "ON c.version_epoch = v.version_epoch WHERE c.batch_key = ?",
+                (str(batch_key),),
+            ).fetchone()
+            return None if row is None else str(row["digest"])
+
     def revoke_batch(self, batch_key: str, reason: str = "late_retraction", revoke_ts: int | None = None) -> bool:
         """Mark a committed batch as revoked and log an audit entry."""
         ts = int(time.time()) if revoke_ts is None else int(revoke_ts)

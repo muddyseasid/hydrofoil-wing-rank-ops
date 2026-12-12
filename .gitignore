@@ -29,3 +29,6 @@ target/
 *.o
 *.obj
 .DS_Store
+
+# 本地排查与验证脚本（不入库）
+.devscripts/

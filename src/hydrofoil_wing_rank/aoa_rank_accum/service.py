@@ -65,6 +65,9 @@ class AoARankAccumulator:
         self._version_epoch = int(version_epoch)
         self._step_index = 0
         self._staged_by_batch: dict[str, list[RankedFoilEntry]] = {}
+        # Memoized exact gradient for the current staged buffer; invalidated
+        # whenever staging, retraction, rollback, or an update mutates state.
+        self._cached_gradient: tuple[list[Fraction], int, int] | None = None
 
     @property
     def version_epoch(self) -> int:
@@ -98,11 +101,14 @@ class AoARankAccumulator:
             return 0
         bucket = self._staged_by_batch.setdefault(batch_key, [])
         bucket.extend(items)
+        self._cached_gradient = None
         return len(items)
 
     def retract_batch(self, batch_key: str) -> int:
         """Remove staged entries belonging to a revoked batch."""
         removed = self._staged_by_batch.pop(batch_key, [])
+        if removed:
+            self._cached_gradient = None
         return len(removed)
 
     def rollback_to_version(
@@ -116,6 +122,7 @@ class AoARankAccumulator:
             raise ValueError("restored_weights must have length 5")
         wiped_count = sum(len(v) for v in self._staged_by_batch.values())
         self._staged_by_batch.clear()
+        self._cached_gradient = None
         self._weights = [_to_frac(w) for w in restored_weights]
         self._version_epoch = int(new_version_epoch)
         self._step_index = max(0, int(restored_step_index))
@@ -143,28 +150,37 @@ class AoARankAccumulator:
 
         for group_key in sorted(grouped.keys()):
             members = grouped[group_key]
-            count = len(members)
+            # Pre-convert rational inputs once per entry so the O(n^2) pair
+            # loop reuses them instead of rebuilding Decimals/Fractions.
+            prepared = [
+                (
+                    entry,
+                    _to_frac(entry.label_relevance),
+                    Fraction(Decimal(entry.score_exact_str)),
+                    tuple(_to_frac(v) for v in entry.feature_vector),
+                )
+                for entry in members
+            ]
+            count = len(prepared)
             for i in range(count):
-                first = members[i]
-                f_rel = _to_frac(first.label_relevance)
+                first, f_rel, _score_w, _vec_w = prepared[i]
                 for j in range(i + 1, count):
-                    second = members[j]
-                    s_rel = _to_frac(second.label_relevance)
+                    second, s_rel, score_l, vec_l = prepared[j]
                     rel_diff = f_rel - s_rel
                     if abs(rel_diff) < min_gap_frac:
                         continue
-                    winner, loser = (first, second) if rel_diff > 0 else (second, first)
+                    if rel_diff > 0:
+                        win_vec, win_score_frac = _vec_w, prepared[i][2]
+                        lose_vec, lose_score_frac = vec_l, score_l
+                    else:
+                        win_vec, win_score_frac = vec_l, score_l
+                        lose_vec, lose_score_frac = _vec_w, prepared[i][2]
                     total_pairs += 1
-                    score_w = Fraction(Decimal(winner.score_exact_str))
-                    score_l = Fraction(Decimal(loser.score_exact_str))
-                    hinge = margin_frac - (score_w - score_l)
+                    hinge = margin_frac - (win_score_frac - lose_score_frac)
                     if hinge > 0:
                         active_pairs += 1
                         for dim in range(_WEIGHT_DIM):
-                            diff_f = _to_frac(winner.feature_vector[dim]) - _to_frac(
-                                loser.feature_vector[dim]
-                            )
-                            grad_sum[dim] -= diff_f
+                            grad_sum[dim] -= win_vec[dim] - lose_vec[dim]
 
         if total_pairs > 0:
             denom = Fraction(total_pairs)
@@ -191,9 +207,16 @@ class AoARankAccumulator:
         )
         return clipped, raw_norm, clipped_norm, True
 
+    def _compute_exact_gradients_cached(self) -> tuple[list[Fraction], int, int]:
+        if self._cached_gradient is None:
+            grad, total_pairs, active_pairs = self._compute_exact_gradients()
+            self._cached_gradient = (grad, total_pairs, active_pairs)
+        grad, total_pairs, active_pairs = self._cached_gradient
+        return list(grad), total_pairs, active_pairs
+
     def summarize_staged(self) -> StagedGradientSummary:
         """Inspect staged pairwise gradients without modifying weights."""
-        grad, total_pairs, active_pairs = self._compute_exact_gradients()
+        grad, total_pairs, active_pairs = self._compute_exact_gradients_cached()
         clipped, raw_norm, clipped_norm, was_clipped = self._clip_gradient(grad)
         grad_floats = tuple(_frac_to_float_12(g) for g in clipped)
         return StagedGradientSummary(
@@ -215,7 +238,7 @@ class AoARankAccumulator:
 
     def apply_staged_update(self, next_version_epoch: int | None = None) -> WeightUpdateSnapshot:
         """Apply clipped pairwise gradient step with regatta decay and clear buffer."""
-        grad, total_pairs, _ = self._compute_exact_gradients()
+        grad, total_pairs, _ = self._compute_exact_gradients_cached()
         clipped, raw_norm, clipped_norm, _ = self._clip_gradient(grad)
 
         decay_denom = 1.0 + self._config.regatta_decay * float(self._step_index)
@@ -242,6 +265,7 @@ class AoARankAccumulator:
         if next_version_epoch is not None:
             self._version_epoch = int(next_version_epoch)
         self._staged_by_batch.clear()
+        self._cached_gradient = None
 
         weights_tuple = self.current_weights
         digest_src = "|".join(f"{w:.12f}" for w in weights_tuple) + f"|{self._step_index}"

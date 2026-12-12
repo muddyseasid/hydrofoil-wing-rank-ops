@@ -120,14 +120,62 @@ class TestWingShardScorer(unittest.TestCase):
 
     def test_version_fence_rejects_stale_epoch_and_reset_wipes(self) -> None:
         scorer = WingShardScorer(ScoringWeights(version_epoch=2))
-        stale_feat = _feat("CF-OLD", 1, 0.5, epoch=1)
-        with self.assertRaises(ValueError):
-            scorer.ingest_features([stale_feat], "old", version_epoch=2)
+        # The explicit version_epoch argument is the authoritative fence;
+        # features retained across forward commits carry older epoch stamps
+        # but remain valid under the advanced lineage.
+        retained_feat = _feat("CF-OLD", 1, 0.5, epoch=1)
+        self.assertEqual(scorer.ingest_features([retained_feat], "retained", version_epoch=2), 1)
         with self.assertRaises(ValueError):
             scorer.ingest_features([_feat("CF-2", 2, 0.5, epoch=2)], "old", version_epoch=1)
         scorer.reset_for_version(3)
         self.assertEqual(scorer.version_epoch, 3)
         self.assertEqual(scorer.summarize_shards(), ())
+        with self.assertRaises(ValueError):
+            scorer.ingest_features([_feat("CF-3", 3, 0.5, epoch=3)], "post-rollback", version_epoch=2)
+
+    def test_advance_version_retains_records_and_rescores_with_new_weights(self) -> None:
+        feats = [
+            _feat(
+                f"CF-{i:02d}",
+                i,
+                z_ld=-1.0 + i * 0.4,
+                shard_id=i % 4,
+                batch_key="ba" if i < 4 else "bb",
+            )
+            for i in range(8)
+        ]
+        scorer = WingShardScorer(ScoringWeights(version_epoch=0))
+        scorer.ingest_features(feats[:4], "ba", version_epoch=0)
+        scorer.ingest_features(feats[4:], "bb", version_epoch=0)
+        combined = scorer.rank_top_k(top_k=8)
+
+        new_weights = ScoringWeights.from_tuple(
+            (0.55, 0.12, 0.18, 0.10, 0.30), bias=0.04, version_epoch=1
+        )
+        scorer.advance_version(1, new_weights)
+        advanced = scorer.rank_top_k(top_k=8)
+
+        # Historical records survive the forward fence and all eight wings
+        # (two batches) participate in the single cumulative leaderboard.
+        self.assertEqual(scorer.version_epoch, 1)
+        self.assertEqual(advanced.total_candidates, 8)
+        all_batch_keys = {k for summ in advanced.shard_summaries for k in summ.batch_keys}
+        self.assertEqual(all_batch_keys, {"ba", "bb"})
+        # New weights change the scores, proving retained records are
+        # re-derived under the new policy rather than frozen at ingest.
+        self.assertNotEqual(
+            [e.score_exact_str for e in combined.top_k],
+            [e.score_exact_str for e in advanced.top_k],
+        )
+
+        # Retracting the later batch restores the exact single-batch state
+        # under the active weights, with zero residual drift.
+        clean = WingShardScorer(new_weights)
+        clean.ingest_features(feats[:4], "ba", version_epoch=1)
+        scorer.retract_batch("bb")
+        restored = scorer.rank_top_k(top_k=4)
+        self.assertEqual(restored.ranking_digest, clean.rank_top_k(top_k=4).ranking_digest)
+        self.assertEqual(restored.shard_summaries, clean.rank_top_k(top_k=4).shard_summaries)
 
     def test_quantize_fraction_12_is_deterministic_round_half_even(self) -> None:
         self.assertEqual(quantize_fraction_12(Fraction(1, 3)), "0.333333333333")

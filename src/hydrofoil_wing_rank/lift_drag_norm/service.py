@@ -130,16 +130,88 @@ class LiftDragNormalizer:
 
     def __init__(self, version_epoch: int = 0) -> None:
         self._version_epoch = int(version_epoch)
-        self._staged_by_batch: dict[str, list[CanonicalFoilCandidate]] = {}
+        # batch_key -> (ingest_epoch, candidates); confirmed wing observations
+        # are retained facts that survive a policy rollback.
+        self._staged_by_batch: dict[str, tuple[int, list[CanonicalFoilCandidate]]] = {}
+        # sort_key -> (ingest_epoch, published normalized feature). Once a
+        # feature is published its z-scores are frozen so later batches and
+        # rollback replays never rewrite historical wing scores.
+        self._published_features: dict[
+            tuple[str, str, int, str], tuple[int, NormalizedFoilFeature]
+        ] = {}
+        # bucket_key -> per-column online exact rational shifted moments.
+        self._bucket_moments: dict[str, dict[str, ShiftedMomentState]] = {}
 
     @property
     def version_epoch(self) -> int:
         return self._version_epoch
 
-    def reset_for_version(self, new_version_epoch: int) -> None:
-        """Atomically wipe staged candidates and advance the normalization fence."""
-        self._staged_by_batch.clear()
-        self._version_epoch = int(new_version_epoch)
+    def reset_for_version(
+        self,
+        new_version_epoch: int,
+        retained_epoch: int | None = None,
+    ) -> None:
+        """Advance the fence and, on rollback, truncate to a retained epoch.
+
+        Candidate observations and their published normalized features from
+        batches ingested at epochs < ``retained_epoch`` are kept. A batch
+        ingested at epoch ``e`` only becomes the committed version ``e + 1``,
+        so rolling back to checkpoint ``retained_epoch`` must drop every batch
+        whose ingest epoch is >= that checkpoint (the revoked descendants).
+        When ``retained_epoch is None`` every staged item is wiped.
+        """
+        target = int(new_version_epoch)
+        if retained_epoch is None:
+            self._staged_by_batch.clear()
+            self._published_features.clear()
+            self._bucket_moments.clear()
+        else:
+            keep_epoch = int(retained_epoch)
+            self._staged_by_batch = {
+                key: (epoch, items)
+                for key, (epoch, items) in self._staged_by_batch.items()
+                if epoch < keep_epoch
+            }
+            self._published_features = {
+                key: (epoch, feat)
+                for key, (epoch, feat) in self._published_features.items()
+                if epoch < keep_epoch
+            }
+            # Rebuild online moments deterministically from retained raw
+            # observations in canonical order so replay statistics match.
+            self._bucket_moments = {}
+            retained = self._canonical_staged_candidates()
+            for cand in retained:
+                moments = self._bucket_moments.setdefault(
+                    cand.bucket_key,
+                    {
+                        "ld": ShiftedMomentState.empty(),
+                        "camber": ShiftedMomentState.empty(),
+                        "takeoff": ShiftedMomentState.empty(),
+                    },
+                )
+                moments["ld"] = self._fold_sample(
+                    moments["ld"], _to_exact_fraction(cand.lift_drag_ratio)
+                )
+                moments["camber"] = self._fold_sample(
+                    moments["camber"], _to_exact_fraction(cand.chord_camber_pct)
+                )
+                moments["takeoff"] = self._fold_sample(
+                    moments["takeoff"], _to_exact_fraction(cand.takeoff_knots)
+                )
+        self._version_epoch = target
+
+    def advance_version(self, next_version_epoch: int) -> None:
+        """Advance the normalization fence while retaining staged candidates.
+
+        Forward commits accumulate candidates across micro-batches, so the
+        epoch fence must move on without wiping the shared normalization
+        window. A rollback uses ``reset_for_version`` with a retained epoch.
+        """
+        target = int(next_version_epoch)
+        if target < self._version_epoch:
+            raise ValueError("cannot move version_epoch backward without rollback reset")
+        self._version_epoch = target
 
     def stage_candidates(
         self,
@@ -155,18 +227,23 @@ class LiftDragNormalizer:
         items = list(candidates)
         if not items:
             return 0
-        bucket = self._staged_by_batch.setdefault(batch_key, [])
+        bucket = self._staged_by_batch.setdefault(
+            batch_key, (self._version_epoch, [])
+        )[1]
         bucket.extend(items)
         return len(items)
 
     def retract_batch(self, batch_key: str) -> int:
-        """Remove staged candidates belonging to a revoked batch."""
-        removed = self._staged_by_batch.pop(batch_key, [])
-        return len(removed)
+        """Remove staged candidates and published features of a revoked batch."""
+        entry = self._staged_by_batch.pop(batch_key, None)
+        removed = 0 if entry is None else len(entry[1])
+        for key in [k for k, (_e, feat) in self._published_features.items() if feat.batch_key == batch_key]:
+            self._published_features.pop(key, None)
+        return removed
 
     def _canonical_staged_candidates(self) -> tuple[CanonicalFoilCandidate, ...]:
         dedup: dict[tuple[str, str, int, str], CanonicalFoilCandidate] = {}
-        for batch_items in self._staged_by_batch.values():
+        for _epoch, batch_items in self._staged_by_batch.values():
             for cand in batch_items:
                 existing = dedup.get(cand.sort_key)
                 if existing is None or cand.catalog_ts < existing.catalog_ts:
@@ -177,10 +254,106 @@ class LiftDragNormalizer:
         self,
         expected_buckets: Iterable[str] = (),
     ) -> NormBatchOutput:
-        """Normalize all staged candidates using canonical first-valid anchors."""
+        """Normalize staged candidates, freezing published features per key."""
         return self.normalize_candidates(
             self._canonical_staged_candidates(),
             expected_buckets=expected_buckets,
+        )
+
+    def published_features(self) -> tuple[NormalizedFoilFeature, ...]:
+        """Return all frozen normalized features in canonical key order."""
+        return tuple(
+            self._published_features[key][1]
+            for key in sorted(self._published_features.keys())
+        )
+
+    def streaming_normalize_batch(
+        self,
+        candidates: Iterable[CanonicalFoilCandidate],
+        batch_key: str,
+        version_epoch: int,
+    ) -> tuple[NormalizedFoilFeature, ...]:
+        """Normalize a new batch in O(batch size) using online sufficient stats.
+
+        Per-bucket exact rational shifted moments are carried across batches,
+        so each candidate is scored exactly once against the bucket statistics
+        observed up to and including its own batch. Published z-scores are
+        frozen, keeping the full-window recomputation semantics while making
+        the cumulative pipeline linear in the total candidate count.
+        """
+        if int(version_epoch) != self._version_epoch:
+            raise ValueError(
+                f"stale version_epoch={version_epoch}, active={self._version_epoch}"
+            )
+        ordered = tuple(sorted(candidates, key=lambda c: c.sort_key))
+        grouped: dict[str, list[CanonicalFoilCandidate]] = {}
+        for cand in ordered:
+            grouped.setdefault(cand.bucket_key, []).append(cand)
+
+        emitted: list[NormalizedFoilFeature] = []
+        for b_key in sorted(grouped.keys()):
+            members = grouped[b_key]
+            state = self._bucket_moments.get(b_key)
+            if state is None:
+                state = {
+                    "ld": ShiftedMomentState.empty(),
+                    "camber": ShiftedMomentState.empty(),
+                    "takeoff": ShiftedMomentState.empty(),
+                }
+                self._bucket_moments[b_key] = state
+
+            for cand in members:
+                cached = self._published_features.get(cand.sort_key)
+                if cached is not None:
+                    emitted.append(cached[1])
+                    continue
+
+                f_ld = _to_exact_fraction(cand.lift_drag_ratio)
+                f_cb = _to_exact_fraction(cand.chord_camber_pct)
+                f_to = _to_exact_fraction(cand.takeoff_knots)
+                state["ld"] = self._fold_sample(state["ld"], f_ld)
+                state["camber"] = self._fold_sample(state["camber"], f_cb)
+                state["takeoff"] = self._fold_sample(state["takeoff"], f_to)
+
+                mean_ld, var_ld, zv_ld = _moment_mean_var(state["ld"])
+                mean_cb, var_cb, zv_cb = _moment_mean_var(state["camber"])
+                mean_to, var_to, zv_to = _moment_mean_var(state["takeoff"])
+                feature = NormalizedFoilFeature(
+                    candidate_key=cand.canonical_key,
+                    query_id=cand.query_id,
+                    race_class=cand.race_class,
+                    foil_sku=cand.foil_sku,
+                    query_seq=cand.query_seq,
+                    shard_id=cand.shard_id,
+                    batch_key=cand.batch_key,
+                    z_lift_drag=_compute_z_score(f_ld, mean_ld, var_ld, zv_ld),
+                    z_chord_camber=_compute_z_score(f_cb, mean_cb, var_cb, zv_cb),
+                    z_takeoff_speed=_compute_z_score(f_to, mean_to, var_to, zv_to),
+                    shim_angle_deg=cand.stabilizer_shim_deg,
+                    wind_knots=cand.wind_knots,
+                    cavitation_risk=cand.cavitation_risk,
+                    label_relevance=cand.label_relevance,
+                    version_epoch=self._version_epoch,
+                )
+                emitted.append(feature)
+                self._published_features.setdefault(
+                    feature.sort_key, (self._version_epoch, feature)
+                )
+
+        emitted.sort(key=lambda f: f.sort_key)
+        return tuple(emitted)
+
+    @staticmethod
+    def _fold_sample(state: ShiftedMomentState, value: Fraction) -> ShiftedMomentState:
+        if state.count == 0:
+            return ShiftedMomentState(count=1, anchor=value, sum_delta=Fraction(0), sum_sq_delta=Fraction(0))
+        rebased = _rebase_moment(state, value) if value < state.anchor else state
+        delta = value - rebased.anchor
+        return ShiftedMomentState(
+            count=rebased.count + 1,
+            anchor=rebased.anchor,
+            sum_delta=rebased.sum_delta + delta,
+            sum_sq_delta=rebased.sum_sq_delta + delta * delta,
         )
 
     def normalize_candidates(
@@ -188,7 +361,12 @@ class LiftDragNormalizer:
         candidates: Iterable[CanonicalFoilCandidate],
         expected_buckets: Iterable[str] = (),
     ) -> NormBatchOutput:
-        """Compute exact offset-invariant z-scores grouped by (race_class, query_id)."""
+        """Compute exact offset-invariant z-scores grouped by (race_class, query_id).
+
+        Already-published candidates keep their frozen z-scores; only unseen
+        candidates are normalized against the current bucket window, which
+        keeps historical wing scores stable as later micro-batches arrive.
+        """
         ordered = tuple(sorted(candidates, key=lambda c: c.sort_key))
         grouped: dict[str, list[CanonicalFoilCandidate]] = {}
         for cand in ordered:
@@ -201,6 +379,8 @@ class LiftDragNormalizer:
 
         bucket_stats: dict[str, BucketNormStats] = {}
         normalized_items: list[NormalizedFoilFeature] = []
+        emit_epoch = self._version_epoch
+        newly_published: list[NormalizedFoilFeature] = []
 
         for b_key in sorted(grouped.keys()):
             members = grouped[b_key]
@@ -230,29 +410,38 @@ class LiftDragNormalizer:
                 mean_takeoff=float(_fraction_to_decimal_12(mean_to)),
                 std_takeoff=float(_fraction_sqrt_decimal(var_to)),
                 zero_var_flags=(zv_ld, zv_cb, zv_to),
-                version_epoch=self._version_epoch,
+                version_epoch=emit_epoch,
             )
 
             for cand, f_ld, f_cb, f_to in zip(members, ld_vals, camber_vals, takeoff_vals):
-                normalized_items.append(
-                    NormalizedFoilFeature(
-                        candidate_key=cand.canonical_key,
-                        query_id=cand.query_id,
-                        race_class=cand.race_class,
-                        foil_sku=cand.foil_sku,
-                        query_seq=cand.query_seq,
-                        shard_id=cand.shard_id,
-                        batch_key=cand.batch_key,
-                        z_lift_drag=_compute_z_score(f_ld, mean_ld, var_ld, zv_ld),
-                        z_chord_camber=_compute_z_score(f_cb, mean_cb, var_cb, zv_cb),
-                        z_takeoff_speed=_compute_z_score(f_to, mean_to, var_to, zv_to),
-                        shim_angle_deg=cand.stabilizer_shim_deg,
-                        wind_knots=cand.wind_knots,
-                        cavitation_risk=cand.cavitation_risk,
-                        label_relevance=cand.label_relevance,
-                        version_epoch=self._version_epoch,
-                    )
+                cached = self._published_features.get(cand.sort_key)
+                if cached is not None:
+                    normalized_items.append(cached[1])
+                    continue
+                feature = NormalizedFoilFeature(
+                    candidate_key=cand.canonical_key,
+                    query_id=cand.query_id,
+                    race_class=cand.race_class,
+                    foil_sku=cand.foil_sku,
+                    query_seq=cand.query_seq,
+                    shard_id=cand.shard_id,
+                    batch_key=cand.batch_key,
+                    z_lift_drag=_compute_z_score(f_ld, mean_ld, var_ld, zv_ld),
+                    z_chord_camber=_compute_z_score(f_cb, mean_cb, var_cb, zv_cb),
+                    z_takeoff_speed=_compute_z_score(f_to, mean_to, var_to, zv_to),
+                    shim_angle_deg=cand.stabilizer_shim_deg,
+                    wind_knots=cand.wind_knots,
+                    cavitation_risk=cand.cavitation_risk,
+                    label_relevance=cand.label_relevance,
+                    version_epoch=emit_epoch,
                 )
+                normalized_items.append(feature)
+                newly_published.append(feature)
+
+        for feature in newly_published:
+            self._published_features.setdefault(
+                feature.sort_key, (emit_epoch, feature)
+            )
 
         normalized_items.sort(key=lambda f: f.sort_key)
         return NormBatchOutput(

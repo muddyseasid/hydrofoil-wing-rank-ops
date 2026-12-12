@@ -81,7 +81,8 @@ class CavitationGateService:
         self._config = config or CavitationGateConfig()
         self._config.validate()
         self._version_epoch = int(version_epoch)
-        self._baseline_samples: list[Fraction] = []
+        # (ingest_epoch, healthy shard mean-cavitation sample) pairs.
+        self._baseline_samples: list[tuple[int, Fraction]] = []
         self._quarantine_strikes: dict[int, int] = {}
 
     @property
@@ -98,20 +99,52 @@ class CavitationGateService:
             raise ValueError("cannot move version_epoch backward without rollback reset")
         self._version_epoch = int(next_version_epoch)
 
-    def reset_for_version(self, new_version_epoch: int) -> None:
-        """Atomically wipe drift baseline and quarantine state on version rollback."""
-        self._baseline_samples.clear()
+    def reset_for_version(
+        self,
+        new_version_epoch: int,
+        retained_epoch: int | None = None,
+    ) -> None:
+        """Advance the fence and, on rollback, truncate the drift baseline.
+
+        Healthy baseline samples committed at epochs <= ``retained_epoch``
+        survive so replay gate decisions match history; later samples and all
+        quarantine strikes are cleared. ``retained_epoch=None`` wipes every
+        sample (full reset semantics).
+        """
+        if retained_epoch is None:
+            self._baseline_samples.clear()
+        else:
+            keep_epoch = int(retained_epoch)
+            self._baseline_samples = [
+                (epoch, sample)
+                for epoch, sample in self._baseline_samples
+                if epoch < keep_epoch
+            ]
         self._quarantine_strikes.clear()
         self._version_epoch = int(new_version_epoch)
+
+    def snapshot_baseline(self) -> tuple[tuple[int, Fraction], ...]:
+        """Return an immutable snapshot of the committed drift baseline."""
+        return tuple(self._baseline_samples)
+
+    def restore_baseline(
+        self,
+        snapshot: Iterable[tuple[int, Fraction]],
+        version_epoch: int,
+    ) -> None:
+        """Restore a checkpointed drift baseline and reinstall the fence."""
+        self._baseline_samples = list(snapshot)
+        self._quarantine_strikes.clear()
+        self._version_epoch = int(version_epoch)
 
     def _baseline_mean_std(self) -> tuple[float, float]:
         if not self._baseline_samples:
             return 0.0, 0.0
-        anchor = self._baseline_samples[0]
+        anchor = self._baseline_samples[0][1]
         count = len(self._baseline_samples)
         sum_d = Fraction(0)
         sum_sq = Fraction(0)
-        for sample in self._baseline_samples:
+        for _epoch, sample in self._baseline_samples:
             diff = sample - anchor
             sum_d += diff
             sum_sq += diff * diff
@@ -236,7 +269,9 @@ class CavitationGateService:
             )
 
         if commit_baseline and healthy_cav_samples:
-            self._baseline_samples.extend(healthy_cav_samples)
+            self._baseline_samples.extend(
+                (self._version_epoch, sample) for sample in healthy_cav_samples
+            )
             # Keep bounded sliding baseline window for O(1) memory overhead.
             if len(self._baseline_samples) > 128:
                 self._baseline_samples = self._baseline_samples[-128:]
